@@ -40,12 +40,17 @@ const tripLink = (id, stop, dest) => `#trip/${id}/${stop ?? ""}/${dest ?? ""}`;
 
 async function api(path, body) {
   let r;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), path === "init" ? 60000 : 15000);
   try {
-    r = await fetch("api/" + path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  } catch { throw new Error("Can't reach Bus Buddy. Check that the server window is still open."); }
-  const j = await r.json().catch(() => ({ error: "The server sent something unexpected." }));
-  if (!r.ok) throw new Error(j.error || "Something went wrong.");
-  return j;
+    r = await fetch("api/" + path, body === undefined ? { signal: controller.signal, cache: "no-store" } : { signal: controller.signal, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const data = await r.json();
+    if (r.ok) return data;
+    r = data;
+  } catch {
+    throw new Error("Bus Buddy is unreachable. Check your connection and retry.");
+  } finally { clearTimeout(timeout); }
+  throw new Error(r.error || "Something went wrong.");
 }
 const setClock = c => { clock = { now: c.now, speed: c.speed, traffic: c.traffic, at: performance.now() }; };
 
@@ -89,15 +94,19 @@ function drawBuses() {
   for (const [id, m] of marks) if (!keep.has(id)) { m.remove(); marks.delete(id); }
   for (const b of show) {
     let m = marks.get(b.id);
+    if (m && m.selected !== Boolean(focus && focus.trip === b.id)) {
+      m.remove(); m = null;
+    }
     if (!m) {
       const sel = focus && focus.trip === b.id;
       m = L.marker([b.lat, b.lon], { icon: L.divIcon({ className: "", iconSize: sel ? [40, 28] : [28, 20], html: `<div class="bm${sel ? " sel" : ""}" style="background:${tint(b.line)};height:100%">${b.line}</div>` }), zIndexOffset: sel ? 900 : 0, keyboard: false }).addTo(map);
       m.on("click", () => { go(tripLink(b.id)); });
       m.bindTooltip("", { direction: "top", offset: [0, -10] });
       m.at = m.from = m.goal = [b.lat, b.lon];
-      marks.set(b.id, m);
+      m.selected = Boolean(sel); marks.set(b.id, m);
     }
-    m.setTooltipContent(`${b.line} to ${esc(name(b.to))}, next ${esc(name(b.next))}`);
+    m.setOpacity(b.stale ? 0.5 : 1);
+    m.setTooltipContent(`${b.stale ? "Last known" : b.source === "gps" ? "GPS" : "Demo"} · ${b.line} to ${esc(name(b.to))}, next ${esc(name(b.next))}`);
     m.from = m.at; m.goal = [b.lat, b.lon]; m.t0 = performance.now();
   }
 }
@@ -151,7 +160,7 @@ pages.track = {
     const rows = board.filter(g => !S.line || g.line === S.line);
     put("board", rows.map(g => {
       const b = g.buses[0];
-      return `<a class="arr" href="${tripLink(b.trip, stop)}">${badge(g.line)}<span class="grow"><b class="to">${esc(name(g.to))}</b><span class="meta">${tag(b.delay)}${crowd(b.crowd)}</span></span><span class="eta">${etaBlock(b.eta)}${g.buses[1] ? `<small class="num">then ${g.buses.slice(1, 3).map(x => mins(x.eta)).join(", ")} min</small>` : ""}</span></a>`;
+      return `<a class="arr" href="${tripLink(b.trip, stop)}">${badge(g.line)}<span class="grow"><b class="to">${esc(name(g.to))}</b><span class="meta">${tag(b.delay)}${crowd(b.crowd)}<small>${b.source === "gps" ? "Phone GPS" : "Simulated"}</small></span></span><span class="eta">${etaBlock(b.eta)}${g.buses[1] ? `<small class="num">then ${g.buses.slice(1, 3).map(x => mins(x.eta)).join(", ")} min</small>` : ""}</span></a>`;
     }).join("") || `<p class="empty">No buses leave ${esc(name(stop))} in the next 2 hours.</p>`);
   },
 };
@@ -180,7 +189,7 @@ pages.nearby = {
   async live() {
     const at = S.here || [D.stops[S.stop].lat, D.stops[S.stop].lon];
     const { near } = await api(`near?lat=${at[0]}&lon=${at[1]}`);
-    if (page.name !== "nearby") return;
+    if (page.name !== "nearby" || at.join() !== (S.here || [D.stops[S.stop].lat, D.stops[S.stop].lon]).join()) return;
     put("near", near.map(n => `<div class="card"><div class="row"><b class="grow" style="font-size:18px">${esc(name(n.stop))}</b><span class="mut sm num">${n.km < 0.05 ? "here" : n.km.toFixed(1) + " km" + (n.walk <= 45 ? `, ${n.walk} min walk` : "")}</span></div>
       ${n.board.map(g => `<a class="arr" style="padding:9px 0" href="${tripLink(g.buses[0].trip, n.stop)}">${badge(g.line)}<b class="to grow">${esc(name(g.to))}</b><span class="eta">${etaBlock(g.buses[0].eta).replace("<b", `<b style="font-size:20px"`)}</span></a>`).join("")}
       <button class="link" data-from="${n.stop}">Plan a trip from here</button></div>`).join(""));
@@ -205,21 +214,22 @@ pages.trip = {
       focus = { trip: id, lines: [t.line], stops: [t.stop, t.dest].filter(x => x !== null) };
       drawLines(); if (fresh) centre();
     }
-    put("t-head", `<div class="row"><button class="round" data-back aria-label="Back">${ic("back")}</button>${badge(t.line, 1)}<div class="grow"><h1 style="font-size:21px">to ${esc(name(t.to))}</h1><p class="mut sm">${t.source === "gps" ? "Live from the driver's phone" : t.driver ? "Driver on duty, simulated position" : "Simulated position"}</p></div></div>`);
+    put("t-head", `<div class="row"><button class="round" data-back aria-label="Back">${ic("back")}</button>${badge(t.line, 1)}<div class="grow"><h1 style="font-size:21px">to ${esc(name(t.to))}</h1><p class="mut sm">${t.quiet ? "GPS paused · Last known location" : t.source === "gps" ? "Live from the driver's phone" : t.driver ? "Driver on duty, simulated position" : "Simulated position"}</p></div></div>`);
     let hero;
     if (t.state === "done") hero = `<div class="hero"><div><div class="big word">Trip ended</div><p class="mut" style="margin-top:10px">Pick another bus from the list.</p></div></div>`;
+    else if (t.quiet && !me.passed) hero = '<div class="hero"><b>Waiting for a new GPS position</b></div>';
     else if (me.passed) hero = `<div class="hero"><div><div class="big word">Left</div><p style="margin-top:10px">Passed ${esc(name(t.stop))} at <b class="num">${time(me.eta)}</b></p></div><div style="text-align:right">${crowd(t.crowd.level)}</div></div>`;
     else hero = `<div class="hero"><div><div class="big num${m < 1 ? " word" : ""}">${m < 1 ? "Due" : m < 60 ? m + "<small>min</small>" : span(m)}</div><p style="margin-top:12px">at ${esc(name(t.stop))}, <b class="num">${time(me.eta)}</b></p></div>
       <div style="text-align:right;display:grid;gap:6px;justify-items:end">${tag(t.delay)}${crowd(t.crowd.level)}<span class="mut sm">${clock.traffic} traffic</span></div></div>`;
-    const quiet = t.quiet ? `<div class="news" style="margin-top:12px">${ic("warn")}<span>The driver's phone last sent a location ${span(Math.max(1, Math.round(t.quiet / 60)))} ago. Times may be off.</span></div>` : "";
-    const why = t.state !== "done" && t.delay >= 5 && !me.passed ? `<div class="news" style="margin-top:12px">${ic("warn")}<span><b>${t.delay} min late${t.reason ? ": " + esc(t.reason.toLowerCase()) : ""}</b><br>Timetable said ${time(me.sched)}. ${t.held ? "The bus is waiting now." : "Now expected " + time(me.eta) + "."}</span></div>` : "";
+    const quiet = t.quiet ? `<div class="news" style="margin-top:12px">${ic("warn")}<span>The driver's phone last sent a location ${span(Math.max(1, Math.round(t.quiet / 60)))} ago. Arrival predictions and reminders are paused until GPS returns.</span></div>` : "";
+    const why = !t.quiet && t.state !== "done" && t.delay >= 5 && !me.passed ? `<div class="news" style="margin-top:12px">${ic("warn")}<span><b>${t.delay} min late${t.reason ? ": " + esc(t.reason.toLowerCase()) : ""}</b><br>Timetable said ${time(me.sched)}. ${t.held ? "The bus is waiting now." : "Now expected " + time(me.eta) + "."}</span></div>` : "";
     const o = t.better, alt = o ? `<a class="news good" href="${tripLink(o.trip, t.stop, o.changes ? null : o.end)}">${ic("swap")}<span><b>${o.line} to ${esc(name(o.to))} ${o.sooner >= 2 ? `gets you there ${o.sooner} min sooner` : "has more room"}</b><br>Leaves ${time(o.eta)}, reaches ${esc(name(o.end))} ${time(o.arrive)}${o.changes ? `, with ${o.changes} change` : ""}</span></a>` : "";
     const nx = t.others.length > 1 || (t.others[0] && t.others[0].trip !== id) ? `<div class="next3">${t.others.slice(0, 3).map(b => `<a href="${tripLink(b.trip, t.stop, t.dest)}" ${b.trip === id ? 'aria-current="true"' : ""}><span class="num">${mins(b.eta) < 1 ? "Due" : mins(b.eta)}</span><small>${mins(b.eta) < 1 ? "now" : "min"}</small></a>`).join("")}</div>` : "";
     put("t-main", hero + quiet + why + alt + nx);
 
     const has = (kind, n) => t.alerts.find(a => a.kind === kind && (kind === "getoff" || a.stop === t.stop) && (n === undefined || a.minutes === n));
     const left = (me.eta - now()) / 60, after = t.stops.slice(k + 1).filter(s => !s.passed), off = has("getoff");
-    put("t-alerts", t.state === "done" ? "" : (me.passed ? "" : `<h2>Tell me when it is this close to ${esc(name(t.stop))}</h2>
+    put("t-alerts", t.quiet || t.state === "done" ? "" : (me.passed ? "" : `<h2>Tell me when it is this close to ${esc(name(t.stop))}</h2>
       <div class="circles">${[2, 5, 10, 15, 20].map(n => { const a = has("arrive", n); return `<button data-arrive="${n}" ${pressed(a)} ${!a && left <= n ? "disabled" : ""} aria-label="${n} minutes away">${n}<small>min</small></button>`; }).join("")}</div>
       <button class="btn alt" style="margin-top:14px" data-follow ${pressed(t.following)}>${ic(t.following ? "check" : "bell")}${t.following ? "Delay alerts are on for this bus" : "Tell me if this bus is delayed"}</button>`)
       + (after.length ? `<h2>Remind me to get off</h2>${off ? `<div class="row card"><span class="grow">Reminder set for <b>${esc(name(off.stop))}</b>, ${off.minutes} min before</span><button class="round" data-cancel="${off.id}" aria-label="Remove the get-off reminder">${ic("x")}</button></div>`
@@ -227,7 +237,7 @@ pages.trip = {
 
     put("t-stops", `<ol class="tl" style="--lc:${col}">${t.stops.map((s, j) => {
       const late = Math.round((s.eta - s.sched) / 60), here = t.state === "running" && j === t.i;
-      return `<li class="${s.passed ? "gone" : ""} ${s.id === t.stop ? "me" : ""}"><button data-stop="${s.id}" ${j === t.stops.length - 1 ? "disabled style='color:inherit;cursor:default'" : ""}><span class="${s.passed ? "gone" : ""}"><b>${esc(name(s.id))}</b>${s.id === t.stop ? "<em>Your stop</em>" : s.id === t.dest ? "<em>Get off here</em>" : ""}</span><span class="num" style="white-space:nowrap">${!s.passed && late >= 2 ? `<s>${time(s.sched)}</s>` : ""}${time(s.eta)}</span></button>${here ? `<div class="here">${ic("bus")}${t.f === 0 ? "Bus is here" : "Bus is on this stretch"}</div>` : ""}</li>`;
+      return `<li class="${s.passed ? "gone" : ""} ${s.id === t.stop ? "me" : ""}"><button data-stop="${s.id}" ${j === t.stops.length - 1 ? "disabled style='color:inherit;cursor:default'" : ""}><span class="${s.passed ? "gone" : ""}"><b>${esc(name(s.id))}</b>${s.id === t.stop ? "<em>Your stop</em>" : s.id === t.dest ? "<em>Get off here</em>" : ""}</span><span class="num" style="white-space:nowrap">${!t.quiet && !s.passed && late >= 2 ? `<s>${time(s.sched)}</s>` : ""}${t.quiet && !s.passed ? "—" : time(s.eta)}</span></button>${here && !t.quiet ? `<div class="here">${ic("bus")}${t.f === 0 ? "Bus is here" : "Bus is on this stretch"}</div>` : ""}</li>`;
     }).join("")}</ol>`);
     put("t-crowd", t.state !== "running" ? "" : `<h2>On this bus? How full is it?</h2><div class="seg">${D.crowd.map((c, i) => `<button data-crowd="${i}" ${pressed(t.crowd.from === "riders" && t.crowd.level === i)}>${["Seats", "Standing", "Very full"][i]}</button>`).join("")}</div><p class="mut sm" style="margin-top:8px">${t.crowd.from === "riders" ? `Based on ${t.crowd.count} rider ${t.crowd.count > 1 ? "reports" : "report"}.` : "Showing an estimate until a rider reports."}</p>`);
     if (!$("#rc") || !document.activeElement || document.activeElement.id !== "rc") put("t-rate", t.stops[0].passed || t.state === "done" ? `<h2>How was your trip?</h2><div class="stars" role="group" aria-label="Rating">${[1, 2, 3, 4, 5].map(n => `<button data-star="${n}" class="${n <= t.myRating ? "on" : ""}" aria-label="${n} star${n > 1 ? "s" : ""}">â˜…</button>`).join("")}</div>${t.myRating ? `<label for="rc" style="margin-top:8px">Add a comment (optional)</label><div class="row"><input id="rc" maxlength="400" class="grow"><button class="btn" style="width:auto" data-comment>Send</button></div>` : ""}${t.rating ? `<p class="mut sm" style="margin-top:8px">${t.line} is rated ${t.rating} out of 5 from ${t.ratings} ${t.ratings > 1 ? "ratings" : "rating"}.</p>` : ""}` : "");
@@ -499,6 +509,7 @@ function nav() {
 function show() {
   const [n, ...args] = location.hash.slice(1).split("/"), nm = Object.hasOwn(pages, n) && (n !== "trip" || args[0]) ? n : "track";
   if (page.stop) page.stop();
+  viewFailed = false; statusBanner();
   const sameTrip = nm === "trip" && page.name === "trip" && page.args[0] === args[0];
   page = { name: nm, args, stop: null };
   if (sameTrip) return refresh(true);
@@ -514,17 +525,34 @@ function show() {
   document.title = (nm === "track" ? "" : ({ trip: "Bus", login: "Log in", register: "Register", sos: "Emergency help", driver: "Driver mode" }[nm] || p.title) + " Â· ") + "Bus Buddy";
   refresh(true);
 }
+const warning = document.createElement("div");
+warning.id = "updates-warning";
+warning.setAttribute("role", "status");
+warning.hidden = true;
+document.body.append(warning);
+let viewFailed = false, polling = false, revision = 0;
+function statusBanner() {
+  warning.hidden = online && !viewFailed;
+  warning.textContent = online ? "This view could not update. Retrying…" : "Updates paused. Positions and times may be outdated. Reconnecting…";
+}
 async function refresh(force) {
   const p = pages[page.name];
   if (!p.live || (!force && p.every && Date.now() - drawn < p.every * 1000)) return;
   drawn = Date.now();
-  try { await p.live(); }
+  const request = ++revision, current = page;
+  try {
+    await p.live();
+    if (request === revision && current === page) { viewFailed = false; statusBanner(); }
+  }
   catch (e) {
-    if (page.name === "trip" && !T) $("#view").innerHTML = `<h1>Bus not found</h1><p class="empty">${esc(e.message)}</p><a class="btn" href="#track">See buses</a>`;
-    else if (force) fail(e);
+    if (request !== revision || current !== page) return;
+    viewFailed = true; statusBanner(); drawn = 0;
+    if (force) fail(e);
   }
 }
 async function loop() {
+  if (polling || !D || !D.stops) return;
+  polling = true;
   try {
     const r = await api("live?since=" + since);
     if (!online) { online = true; toast("Connected again"); }
@@ -535,12 +563,13 @@ async function loop() {
     if (r.roadsVersion !== D.roadsVersion) { const u = D.user; D = await api("init"); D.user = D.user || u; drawLines(); }
     drawBuses(); nav(); await refresh();
   } catch (e) { if (online) { online = false; fail(e); } }
+  polling = false; statusBanner();
   clearTimeout(timer); timer = setTimeout(loop, document.hidden ? 4000 : 2000);
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { clearTimeout(timer); loop(); } });
 addEventListener("hashchange", show);
 (async () => {
-  try { D = await api("init"); } catch (e) { $("#view").innerHTML = `<h1>Can't start</h1><p class="empty">${esc(e.message)}</p>`; return; }
+  try { D = await api("init"); } catch (e) { $("#view").innerHTML = `<h1>Can't start</h1><p class="empty">${esc(e.message)}</p><button id="retry-start" class="btn">Retry</button>`; $("#retry-start").onclick = () => location.reload(); return; }
   if (!D.stops[S.stop]) S.stop = 1; if (!D.stops[S.from]) S.from = 1; if (!D.stops[S.to]) S.to = 7;
   setClock(D.clock); show(); requestAnimationFrame(animate); loop();
 })();
