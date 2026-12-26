@@ -176,3 +176,10 @@ body.auth #nav{display:none}
 .over .ic{width:110px;height:110px;stroke-width:1.500}.over h1{font-size:38px}.over .btn{background:var(--on);color:#fff;max-width:300px;margin-top:14px}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}
 @media (min-width:900px){#toasts{right:auto;width:400px;left:20px;margin:0}}
+
+#updates-warning {
+  position:fixed; z-index:3000; bottom:calc(78px + env(safe-area-inset-bottom));
+  left:50%; transform:translateX(-50%); width:min(90vw,420px);
+  background:#782812; color:white; padding:10px 16px; border-radius:12px;
+  text-align:center; font-size:14px; pointer-events:none;
+}

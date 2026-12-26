@@ -96,6 +96,9 @@ class Trip:
     __slots__ = ("id", "line", "dir", "start", "stops", "free", "sched", "real", "incident")
 
 
+GPS_QUIET = 60
+
+
 class Engine:
     def __init__(self):
         self.holds = {}      # trip id -> list of [start, seconds, reason]
@@ -244,6 +247,7 @@ class Engine:
             self.views.clear()
         g = self.gps.get(t.id)
         v = self._gps_view(t, g, now) if g else self._sim_view(t, now)
+        v["stale"] = bool(g and v["state"] == "running" and now - g["at"] > GPS_QUIET)
         n = len(t.stops)
         nxt = min(n - 1, v["i"] + 1) if v["state"] != "waiting" else 0
         v["next"] = nxt
@@ -347,6 +351,12 @@ class Engine:
         if km_between((lat, lon), stop_pos(t.stops[-1])) < 0.15:
             best = (best[0], len(t.stops) - 1.0)
         old = self.gps.get(tid)
+        # A noisy fix just behind a stop must not un-pass that stop.
+        if old and best[1] < old["prog"]:
+            if old["prog"] - best[1] > 0.5:
+                return None
+            best = (best[0], old["prog"])
+            lat, lon = old["lat"], old["lon"]
         seen = dict(old["passed"]) if old else {}
         for k in range(int(best[1]) + 1):
             seen.setdefault(k, now)
@@ -366,7 +376,7 @@ class Engine:
         pool = []
         for t in self.relevant(now, (leave - now) + 9 * 3600):
             v = self.view(t, now)
-            if v["state"] != "done" and v["etas"][-1] > leave:
+            if not v["stale"] and v["state"] != "done" and v["etas"][-1] > leave:
                 pool.append((t, v))
         found, at = [], leave
         for _ in range(limit + 2):

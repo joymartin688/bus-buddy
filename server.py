@@ -39,7 +39,7 @@ HASH_ROUNDS = 600000
 SPEEDS = (1, 10, 30)
 KINDS = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".svg": "image/svg+xml", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8"}
-GPS_QUIET = 60          # seconds without a GPS update before riders are told
+GPS_QUIET = transit.GPS_QUIET          # seconds without a GPS update before riders are told
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT, pass TEXT,
@@ -227,7 +227,7 @@ class App:
         return {"id": t.id, "line": t.line["code"], "dir": t.dir, "to": t.stops[-1], "state": v["state"],
                 "lat": round(v["pos"][0], 6), "lon": round(v["pos"][1], 6), "delay": round(v["delay"] / MIN),
                 "next": t.stops[v["next"]], "eta": v["etas"][v["next"]], "crowd": self.crowd(t, v["i"], now)["level"],
-                "source": v["source"], "reason": v["reason"]}
+                "stale": v["stale"], "source": v["source"], "reason": v["reason"]}
 
     def init(self, user):
         roads = {}
@@ -282,14 +282,14 @@ class App:
                 continue
             k = t.stops.index(stop)
             v = self.engine.view(t, now)
-            if v["passed"][k] or v["state"] == "done":
+            if v["stale"] or v["passed"][k] or v["state"] == "done":
                 continue
             groups.setdefault((t.line["code"], t.dir), []).append((v["etas"][k], t, v, k))
         out = []
         for (c, d), got in groups.items():
             got.sort(key=lambda g: g[0])
             out.append({"line": c, "dir": d, "to": got[0][1].stops[-1], "buses": [
-                {"trip": t.id, "eta": eta, "sched": t.sched[k][0], "delay": round((eta - t.sched[k][0]) / MIN),
+                {"trip": t.id, "source": v["source"], "eta": eta, "sched": t.sched[k][0], "delay": round((eta - t.sched[k][0]) / MIN),
                  "crowd": self.crowd(t, k, now)["level"], "reason": v["reason"], "state": v["state"]}
                 for eta, t, v, k in got[:4]]})
         return sorted(out, key=lambda g: g["buses"][0]["eta"])
@@ -320,7 +320,7 @@ class App:
         out = {"id": tid, "line": t.line["code"], "dir": t.dir, "to": t.stops[-1], "state": v["state"], "i": v["i"],
                "f": round(v["f"], 3), "next": v["next"], "delay": round((v["etas"][k] - t.sched[k][0]) / MIN),
                "reason": v["reason"], "held": v["held"], "source": v["source"], "driver": bool(drive), "lat": v["pos"][0], "lon": v["pos"][1],
-               "quiet": round(now - v["seen"]) if now - v["seen"] > GPS_QUIET else 0,
+               "quiet": round(now - v["seen"]) if v["stale"] else 0,
                "crowd": self.crowd(t, max(k, v["i"]), now), "stop": stop, "dest": dest,
                "stops": [{"id": s, "sched": t.sched[j][0], "eta": v["etas"][j], "passed": v["passed"][j]}
                          for j, s in enumerate(t.stops)],
@@ -417,6 +417,8 @@ class App:
         for a in self.rows("SELECT * FROM alerts WHERE state='active'"):
             t = self.engine.trip(a["trip"])
             v = self.engine.view(t, now)
+            if v["stale"]:
+                continue
             k = t.stops.index(a["stop"])
             name, bus = STOPS[a["stop"]][0], bus_name(t)
             left = (v["etas"][k] - now) / MIN
@@ -441,6 +443,8 @@ class App:
         for f in self.rows("SELECT * FROM follows"):
             t = self.engine.trip(f["trip"])
             v = self.engine.view(t, now)
+            if v["stale"]:
+                continue
             k = t.stops.index(f["stop"])
             name, late = STOPS[f["stop"]][0], (v["etas"][k] - t.sched[k][0]) / MIN
             if v["state"] == "done" and not v["passed"][k]:
@@ -517,6 +521,8 @@ class App:
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             raise Problem("That location is not valid.")
         km = self.engine.set_gps(cur["trip"], lat, lon, self.now())
+        if km is None:
+            raise Problem("GPS moved backwards along the route. Check the direction of travel.", 409)
         if km > 3:
             seen = "its last good location" if cur["trip"] in self.engine.gps else "the simulated bus"
             raise Problem("This phone is %s km from the route, so riders see %s." % (format(round(km), ","), seen), 409)

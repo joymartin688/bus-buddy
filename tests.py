@@ -81,6 +81,24 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(self.e.view(t, now)["pos"], mid)
 
 
+    def test_stale_location_recovers(self):
+        now = DAY + 13 * 3600
+        t = next(iter(self.e.relevant(now, 0, "B4")))
+        point = transit.stop_pos(t.stops[0])
+        self.e.set_gps(t.id, *point, now)
+        self.assertFalse(self.e.view(t, now)["stale"])
+        self.assertTrue(self.e.view(t, now + 65)["stale"])
+        self.e.set_gps(t.id, *point, now + 70)
+        self.assertFalse(self.e.view(t, now + 70)["stale"])
+
+    def test_gps_cannot_reopen_passed_stops(self):
+        now = DAY + 13 * 3600
+        t = next(iter(self.e.relevant(now, 0, "B4")))
+        self.e.set_gps(t.id, *transit.stop_pos(t.stops[2]), now)
+        before = self.e.view(t, now)
+        self.assertIsNone(self.e.set_gps(t.id, *transit.stop_pos(t.stops[0]), now+5))
+        self.assertEqual(before["passed"], self.e.view(t, now+5)["passed"])
+
 class ApiTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
